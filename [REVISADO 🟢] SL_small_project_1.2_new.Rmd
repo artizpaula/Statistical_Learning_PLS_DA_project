@@ -1,0 +1,698 @@
+---
+title: "small_project"
+author: "Paula Artiz, Eva Calero, Alicia Mañas, Lidia Sánchez, Eva Sanz"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r libraries}
+library(readxl)
+library(ggplot2)
+library(caret)
+library(pROC)
+library(pls)
+library(ranger)
+seed <- 123
+```
+
+# 1. Import the data
+
+We import the table, transpose it so that each row is a sample, and remove the
+annotation rows. The first 7 columns are sample metadata and the rest are metabolites.
+
+```{r import}
+data <- read_excel("41598_2018_29592_MOESM2_ESM.xlsx")
+
+data_t <- t(data)
+data_t <- data.frame(data_t)
+data_t <- data_t[-(1:14), ]       # remove annotation rows
+colnames(data_t) <- data_t[1, ]   # first row becomes the header
+data_t <- data_t[-1, ]
+rownames(data_t) <- NULL
+
+dim(data_t)
+```
+
+# 2. Exploratory data analysis
+
+## 2.1 Summary statistics
+
+All columns are imported as text, so the metabolite columns are converted to numeric.
+
+```{r summary}
+data_t[, 8:ncol(data_t)] <- lapply(data_t[, 8:ncol(data_t)], as.numeric) # metabolites only
+summary(data_t[, 1:12])
+table(data_t$treatment)
+
+met <- data_t[, 8:ncol(data_t)]
+cat("Zeros:", sum(met == 0, na.rm = TRUE), "out of", sum(!is.na(met)), "values\n")
+```
+
+## 2.2 Normality: raw data vs log10
+
+Some metabolites contain zeros, so we use log10(x + 1). We apply the Shapiro-Wilk test to every metabolite, before and after the transformation.
+
+```{r normality}
+mat_raw <- as.matrix(data_t[, 8:ncol(data_t)])
+y <- factor(ifelse(data_t$treatment == "1 - Male", "Male", "Female"),
+            levels = c("Male", "Female"))
+
+# Data partition (done first to prevent data leakage)
+set.seed(seed)
+idx <- as.vector(createDataPartition(y, p = 0.7, list = FALSE))
+ytr <- y[idx]
+yte <- y[-idx]
+
+Xtr_raw <- mat_raw[idx, , drop = FALSE]
+Xte_raw <- mat_raw[-idx, , drop = FALSE]
+
+# Helper function: apply PQN + log10(x + 1) using parameters learned from train
+apply_prep <- function(m, prep) {
+  m_filtered <- m[, prep$cols80, drop = FALSE]
+  
+  # Calculate sample-specific dilution factor (q) relative to training reference
+  ratios <- sweep(m_filtered, 2, prep$ref, "/")
+  q <- apply(ratios, 1, median, na.rm = TRUE)
+  q[is.na(q) | q == 0] <- 1
+  
+  # Correct dilution and apply log10(x + 1)
+  m_corrected <- sweep(m_filtered, 1, q, "/")
+  X <- log10(m_corrected + 1)
+  
+  if (!is.null(prep$final)) {
+    X <- X[, prep$final, drop = FALSE]
+  }
+  return(X)
+}
+
+# Fit preprocessing strictly on training set
+fit_prep <- function(m) {
+  # 1. Retain metabolites present in >= 80% of training samples
+  cols80 <- colnames(m)[colMeans(m > 0, na.rm = TRUE) >= 0.8]
+  m_filtered <- m[, cols80, drop = FALSE]
+  
+  # 2. Compute median reference spectrum across training samples
+  ref <- apply(m_filtered, 2, median, na.rm = TRUE)
+  
+  # 3. Transform training data and remove zero-variance features
+  X <- apply_prep(m, list(cols80 = cols80, ref = ref, final = NULL))
+  final <- colnames(X)[apply(X, 2, var, na.rm = TRUE) > 0]
+  
+  list(
+    Xtr = X[, final, drop = FALSE],
+    params = list(cols80 = cols80, ref = ref, final = final)
+  )
+}
+
+prep_fit <- fit_prep(Xtr_raw)
+Xtr      <- prep_fit$Xtr
+Xte      <- apply_prep(Xte_raw, prep_fit$params)
+X_all    <- Xtr
+
+# Shapiro-Wilk normality test on within-group residuals (raw vs. preprocessed)
+check_residual_normality <- function(mat, group) {
+  apply(mat, 2, function(col) {
+    res <- residuals(lm(col ~ group))
+    if (var(res, na.rm = TRUE) == 0) return(0)
+    shapiro.test(res)$p.value
+  })
+}
+
+mat_tr <- Xtr_raw[, prep_fit$params$final, drop = FALSE]
+p_raw  <- check_residual_normality(mat_tr, ytr)
+p_log  <- check_residual_normality(Xtr, ytr)
+p_log10 <- check_residual_normality(log10(mat_tr + 1), ytr)   # solo log10
+
+cat("Normal: raw", sum(p_raw > 0.05), "| log10", sum(p_log10 > 0.05),
+    "| PQN+log10", sum(p_log > 0.05), "of", ncol(Xtr), "\n")
+
+pv <- rbind(data.frame(p = p_raw,   version = "Raw"),
+            data.frame(p = p_log10, version = "log10"),
+            data.frame(p = p_log,   version = "PQN + log10"))
+pv$version <- factor(pv$version, levels = c("Raw", "log10", "PQN + log10"))
+ggplot(pv, aes(p)) +
+  geom_histogram(bins = 20, boundary = 0, fill = "steelblue") +
+  geom_vline(xintercept = 0.05, linetype = "dashed", color = "firebrick") +
+  facet_wrap(~ version) + theme_minimal() +
+  labs(title = "Shapiro-Wilk p-values", x = "p-value (red line: 0.05)", y = "Number of metabolites")
+
+```
+
+Shapiro-Wilk is applied to the residuals (each value minus the mean of its sex group). A metabolite is compatible with normality if p > 0.05. This holds for `r sum(p_raw > 0.05)` of `r ncol(Xtr)` metabolites in the raw data, `r sum(p_log10 > 0.05)` after log10(x + 1) and `r sum(p_log > 0.05)` after PQN + log10(x + 1). Still, `r round(100 * mean(p_log <= 0.05))`% reject normality, so we use the Wilcoxon rank-sum test (which does not assume normality) as the main univariate test and Welch's t-test only as an exploratory complement.
+
+## 2.3 Outliers
+
+We count the values with |Z| > 3 in the log-transformed data.
+
+```{r outliers}
+# Z-score outlier detection for each metabolite
+z_outliers <- apply(X_all, 2, function(col) {
+  z <- scale(col)
+  sum(abs(z) > 3, na.rm = TRUE)
+})
+
+n_out <- sum(z_outliers)
+n_cells <- length(X_all)
+
+cat(n_out, "values with |Z| > 3 out of", n_cells,
+    "(", round(100 * n_out / n_cells, 2), "%)\n")
+```
+There are `r n_out` values with |Z| > 3 (`r round(100 * n_out / n_cells, 2)`% of the total). They are divided between a lot of metabolites and samples, without any sample clearly anomalous (table on section 2.5), and with that many metabolites it is expected that some extreme values appear. We do not remove any sample
+
+## 2.4 Exploratory T-test
+
+We can perform a basic t-test to check wether we can see any correlation between the features. 
+
+```{r}
+
+ttest_res <- data.frame(
+  metabolite = colnames(Xtr),
+  mean_diff  = apply(Xtr, 2, function(x) mean(x[ytr == "Male"]) - mean(x[ytr == "Female"])),
+  p_value    = apply(Xtr, 2, function(x) t.test(x ~ ytr)$p.value)   # Welch by default
+)
+ttest_res$fdr <- p.adjust(ttest_res$p_value, method = "BH")
+
+cat("Metabolites with raw p < 0.05:", sum(ttest_res$p_value < 0.05), "of", nrow(ttest_res), "\n")
+cat("Metabolites with FDR < 0.05:  ", sum(ttest_res$fdr < 0.05), "of", nrow(ttest_res), "\n")
+
+knitr::kable(head(ttest_res[order(ttest_res$p_value), ], 10),
+             digits = 4, row.names = FALSE)
+
+hist(ttest_res$p_value, breaks = 20, main = "t-test p-value distribution",
+     xlab = "p-value")
+
+```
+
+
+
+
+## 2.5 Principal component analysis
+
+```{r pca-original}
+# PCA - Original data
+
+# Remove metabolites with zero variance
+keep <- apply(Xtr_raw, 2, sd, na.rm = TRUE) > 0
+
+pca_raw <- prcomp(
+  Xtr_raw[, keep, drop = FALSE],
+  center = TRUE,
+  scale. = TRUE
+)
+
+var_raw <- pca_raw$sdev^2 / sum(pca_raw$sdev^2)
+
+
+cum_var_raw <- cumsum(var_raw)
+n70 <- which(cum_var_raw >= 0.70)[1]
+n90 <- which(cum_var_raw >= 0.90)[1]
+cat("Components for 70% of variance:", n70, "| for 90%:", n90, "\n")
+round(var_raw[1:10] * 100, 2)   # % of variance on first 10 PCs
+
+
+# Cumulative variance plot
+ggplot(
+  data.frame(
+    PC = seq_along(cum_var_raw),
+    Cum = cum_var_raw * 100
+  ),
+  aes(x = PC, y = Cum)
+) +
+  geom_line() +
+  geom_point() +
+  geom_hline(yintercept = c(70, 90), linetype = "dashed") +
+  theme_minimal() +
+  labs(
+    title = "PCA - Cumulative variance explained (Original data)",
+    x = "Principal component",
+    y = "Cumulative variance (%)"
+  )
+
+
+# PCA score plot
+score_raw <- data.frame(
+  PC1 = pca_raw$x[, 1],
+  PC2 = pca_raw$x[, 2],
+  Sex = ytr
+)
+
+ggplot(score_raw, aes(x = PC1, y = PC2, color = Sex)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  theme_minimal() +
+  labs(
+    title = "PCA score plot - Original data",
+    x = paste0("PC1 (", round(var_raw[1] * 100, 1), "%)"),
+    y = paste0("PC2 (", round(var_raw[2] * 100, 1), "%)")
+  )
+
+
+# Number of outlying metabolites in each sample
+z_raw <- scale(Xtr_raw[, keep, drop = FALSE])
+
+sample_outliers_raw <- data.frame(
+  Sample = seq_len(nrow(Xtr_raw)),
+  Sex = ytr,
+  Outlying_metabolites = rowSums(
+    abs(z_raw) > 3,
+    na.rm = TRUE
+  )
+)
+
+# Show the 10 samples with most outliers
+head(
+  sample_outliers_raw[
+    order(-sample_outliers_raw$Outlying_metabolites),
+  ],
+  10
+)
+```
+
+```{r pca-preprocessed}
+# PCA - Preprocessed data
+
+# Calculate PCA
+pca_processed <- prcomp(
+  Xtr,
+  center = TRUE,
+  scale. = TRUE
+)
+var_processed <- pca_processed$sdev^2 /
+  sum(pca_processed$sdev^2)
+
+cum_var_processed <- cumsum(var_processed)
+n70 <- which(cum_var_processed >= 0.70)[1]
+n90 <- which(cum_var_processed >= 0.90)[1]
+cat("Components for 70% of variance:", n70, "| for 90%:", n90, "\n")
+round(var_processed[1:10] * 100, 2)   # % of variance on first 10 PCs
+
+
+ggplot(
+  data.frame(
+    PC = seq_along(cum_var_processed),
+    Cum = cum_var_processed * 100
+  ),
+  aes(x = PC, y = Cum)
+) +
+  geom_line() +
+  geom_point() +
+  geom_hline(yintercept = c(70, 90), linetype = "dashed") +
+  theme_minimal() +
+  labs(
+    title = "PCA - Cumulative variance explained (Preprocessed data)",
+    x = "Principal component",
+    y = "Cumulative variance (%)"
+  )
+
+
+# PCA 
+score_processed <- data.frame(
+  PC1 = pca_processed$x[, 1],
+  PC2 = pca_processed$x[, 2],
+  Sex = ytr
+)
+
+ggplot(score_processed, aes(x = PC1, y = PC2, color = Sex)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  theme_minimal() +
+  labs(
+    title = "PCA score plot - Preprocessed data",
+    x = paste0("PC1 (", round(var_processed[1] * 100, 1), "%)"),
+    y = paste0("PC2 (", round(var_processed[2] * 100, 1), "%)")
+  )
+
+
+# Number of outlying metabolites in each sample
+z_processed <- scale(Xtr)
+
+sample_outliers_processed <- data.frame(
+  Sample = seq_len(nrow(Xtr)),
+  Sex = ytr,
+  Outlying_metabolites = rowSums(
+    abs(z_processed) > 3,
+    na.rm = TRUE
+  )
+)
+
+# Show the 10 samples with most outliers
+head(
+  sample_outliers_processed[
+    order(-sample_outliers_processed$Outlying_metabolites),
+  ],
+  10
+)
+```
+With the preprocessed data we need `r n70` components to be able to explain 70% of the variance and `r n90` for the 90%. PC1 and PC2 explain together `r round(100 * cum_var_processed[2], 1)`%. Meaning, the information is divided between many components and two dimensions are not enough to summarize the data.
+
+# 3. Supervised analysis with PLS-DA
+
+## 3.1 Hold-out for external validation (matched per sex)
+
+The class variable is renamed to valid R names (Male / Female), which caret needs
+to compute class probabilities. The metabolite names are also converted to valid R
+names, and `name_map` lets us translate them back.
+
+`createDataPartition` samples inside each class, so the training and test sets keep
+the same proportion of males and females (70% / 30%).
+
+```{r holdout}
+name_map <- setNames(colnames(Xtr), make.names(colnames(Xtr), unique = TRUE))
+colnames(Xtr) <- names(name_map)
+colnames(Xte) <- names(name_map)
+
+rbind(train = table(ytr), test = table(yte))
+```
+
+The test set is not used again until the final validation. All
+decisions are made with the training set only.
+
+## 3.2 k-fold cross-validation for internal validation
+
+We use 10 folds on the training set. The AUC-ROC is the figure of merit. The
+centering and scaling are done inside each fold by caret (`preProcess` in `train`).
+
+```{r kfold}
+set.seed(seed)
+
+   ctrl <- trainControl(method = "repeatedcv", number = 10, repeats = 5,
+                        classProbs = TRUE, summaryFunction = twoClassSummary,
+                        selectionFunction = "best", savePredictions = "final")
+```
+
+## 3.3 Univariate analysis (training set only) with multiple-testing correction
+
+For each metabolite we apply a Wilcoxon rank-sum test between males and females.
+Since we do `r ncol(Xtr)` tests, the p-values are corrected with the Benjamini-Hochberg
+method (FDR). The log2 fold change is computed from the log10 means.
+
+```{r univariate}
+uni <- data.frame(
+  metabolite = unname(name_map[colnames(Xtr)]),
+  p_value = apply(Xtr, 2, function(x) {wilcox.test(x ~ ytr, exact = FALSE)$p.value}),
+  log2FC = apply(Xtr, 2, function(x) {(mean(x[ytr == "Male"]) - mean(x[ytr == "Female"])) * log2(10)}),
+  AUC = apply(Xtr, 2, function(x) {as.numeric(auc(roc(ytr, x,
+                       levels = c("Male", "Female"),
+                       direction = "<", quiet = TRUE)))})
+)
+
+uni$fdr <- p.adjust(uni$p_value, method = "BH")
+
+cat("Significant metabolites (FDR < 0.05):",
+    sum(uni$fdr < 0.05), "\n")
+
+knitr::kable(head(uni[order(uni$fdr), ], 10),
+             digits = 4, row.names = FALSE)
+```
+
+```{r volcano}
+ggplot(uni, aes(x = log2FC, y = -log10(fdr), color = fdr < 0.05)) +
+  geom_point(alpha = 0.7) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  scale_color_manual(values = c("grey60", "firebrick"), name = "FDR < 0.05") +
+  theme_minimal() +
+  labs(title = "Univariate analysis (training set)",
+       x = "log2 fold change (Male / Female)", y = "-log10 FDR")
+```
+
+This analysis is only descriptive. The PLS-DA model below uses all the metabolites.
+
+## 3.4 PLS-DA model and number of latent variables
+
+We train the PLS-DA model with 1 to 15 latent variables and choose the number
+with the highest cross-validated AUC.
+
+```{r plsda}
+set.seed(seed)
+pls_fit <- train(x = Xtr, y = ytr, method = "pls",
+                 preProcess = c("center", "scale"),
+                 tuneGrid = data.frame(ncomp = 1:15),
+                 trControl = ctrl, metric = "ROC")
+
+pls_fit$results[, c("ncomp", "ROC", "ROCSD", "Sens", "Spec")]
+cat("Best number of latent variables:", pls_fit$bestTune$ncomp, "\n")
+```
+
+```{r plsda-plot}
+ggplot(pls_fit$results, aes(x = ncomp, y = ROC)) +
+  geom_line() + geom_point() +
+  geom_errorbar(aes(ymin = ROC - ROCSD, ymax = ROC + ROCSD), width = 0.2) +
+  geom_vline(xintercept = pls_fit$bestTune$ncomp, linetype = "dashed", color = "red") +
+  theme_minimal() +
+  labs(title = "10-fold CV AUC vs number of latent variables",
+       x = "Latent variables", y = "CV AUC")
+```
+```{r random-forest}
+set.seed(seed)
+rf_fit <- train(x = Xtr, y = ytr, method = "ranger",
+                 trControl = ctrl, metric = "ROC",
+                 num.trees = 1000, importance = "permutation",
+                 tuneGrid = expand.grid(
+                   mtry = c(10, 20, 40, 80, 120, 200),
+                   splitrule = c("gini", "extratrees"),
+                   min.node.size = c(1, 3, 5, 10)))
+
+rf_fit$results[, c("mtry", "splitrule", "min.node.size", "ROC", "ROCSD", "Sens", "Spec")]
+rf_fit$bestTune
+cat("RF CV AUC:",
+    round(merge(rf_fit$bestTune, rf_fit$results)$ROC, 3), "\n")
+cat("PLS-DA CV AUC:",
+    round(merge(pls_fit$bestTune, pls_fit$results)$ROC, 3), "\n")
+```
+
+# 4. Feature Selection
+## 4.1 VIP ranking
+
+We use the variable importance calculated by caret for the final model.
+
+```{r vip}
+vip_scores <- function(model) {
+  W <- model$loading.weights
+  T <- model$scores
+  Q <- model$Yloadings
+  SS <- colSums(T^2) * colSums(Q^2)
+  W_norm <- sweep(W^2, 2, colSums(W^2), "/")
+  vip <- sqrt(nrow(W) * (W_norm %*% SS) / sum(SS))
+  as.vector(vip)
+}
+
+vip <- vip_scores(pls_fit$finalModel)
+names(vip) <- colnames(Xtr)
+
+vip <- sort(vip, decreasing = TRUE)
+
+cat("Metabolites with VIP > 1:", sum(vip > 1), "\n")
+top20 <- data.frame(
+  metabolite = unname(name_map[names(vip)[1:20]]),
+  VIP = vip[1:20]
+)
+knitr::kable(top20, digits = 2, row.names = FALSE)
+```
+
+## 4.2 Recursive Feature Elimination
+
+```{r rfe}
+library(caret)
+
+plsFuncs <- caretFuncs
+plsFuncs$summary <- twoClassSummary
+
+# make a folds variable (we use k=10, a common choice):
+set.seed(seed)
+
+folds <- createFolds(ytr,k = 10,returnTrain = TRUE)
+
+plsFuncs$fit <- function(x, y, first, last, ...) {
+  train(x, y, method = "pls",
+        preProcess = c("center", "scale"),
+        tuneGrid = data.frame(ncomp = 1:min(8, ncol(x))),
+        metric = "ROC",
+        trControl = trainControl(
+          method = "cv", number = 5,
+          classProbs = TRUE,
+          summaryFunction = twoClassSummary
+        ))
+}
+
+plsFuncs$rank <- function(object, x, y) {
+  data.frame(
+    Overall = vip_scores(object$finalModel),
+    var = colnames(x)
+  )[order(-vip_scores(object$finalModel)), ]
+}
+
+rfe_sizes <- c(10, 15, 20, 30, 40, 50, 60, 80, 100)
+
+set.seed(seed)
+rfe_fit <- rfe(
+  Xtr, ytr,
+  sizes = rfe_sizes,
+  metric = "ROC",
+  rfeControl = rfeControl(functions = plsFuncs, method = "cv", number = 10, index = folds, rerank = TRUE)
+)
+
+best_feats <- predictors(rfe_fit)
+
+cat("Optimal number of metabolites:", length(best_feats), "\n")
+
+knitr::kable(rfe_fit$results[, c("Variables", "ROC", "ROCSD")], digits = 3)
+```
+
+# 5. Final model
+
+```{r final-model}
+Xtr_sel <- Xtr[, best_feats, drop = FALSE]
+Xte_sel <- Xte[, best_feats, drop = FALSE]
+
+set.seed(seed)
+final_fit <- train(
+  Xtr_sel, ytr,
+  method = "pls",
+  preProcess = c("center", "scale"),
+  tuneGrid = data.frame(ncomp = 1:min(10, length(best_feats))),
+  trControl = ctrl,
+  metric = "ROC"
+)
+
+knitr::kable(
+  final_fit$results[, c("ncomp", "ROC", "ROCSD", "Sens", "Spec")],
+  digits = 3
+)
+
+cat("Final model:", length(best_feats), "metabolites and",
+    final_fit$bestTune$ncomp, "latent variables\n")
+
+final_vip <- sort(
+  setNames(vip_scores(final_fit$finalModel), best_feats),
+  decreasing = TRUE
+)
+```
+
+# 6. External validation
+The test set is used only now, with the model already fixed.
+
+## 6.1 External validation: PLS-DA RFE-selected variables
+
+```{r external-plsda-60variab}
+prob_te <- predict(final_fit, Xte_sel, type = "prob")[, "Female"]
+pred_te <- predict(final_fit, Xte_sel)
+
+roc_te <- roc(yte, prob_te,
+              levels = c("Male", "Female"),
+              direction = "<", quiet = TRUE)
+
+cat("External validation AUC:",
+    round(as.numeric(auc(roc_te)), 3), "\n")
+
+print(ci.auc(roc_te))
+
+confusionMatrix(pred_te, yte, positive = "Female")
+
+ggroc(roc_te, legacy.axes = TRUE) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  theme_minimal() +
+  labs(title = paste0("Test set ROC (AUC = ",
+                      round(as.numeric(auc(roc_te)), 3), ")"),
+       x = "1 - Specificity",
+       y = "Sensitivity")
+```
+## 6.2 External validation: Random Forest
+
+```{r prediction-randomforest}
+prob_rf <- predict(rf_fit, Xte, type = "prob")[, "Female"]
+pred_rf <- predict(rf_fit, Xte)
+roc_rf  <- roc(yte, prob_rf, levels = c("Male", "Female"),
+               direction = "<", quiet = TRUE)
+
+cat("RF test AUC:", round(as.numeric(auc(roc_rf)), 3), "\n")
+confusionMatrix(pred_rf, yte, positive = "Female")
+
+```
+## 6.3 External validation: PLS-DA All variables
+
+```{r external-plsda-allvariab}
+prob_pls <- predict(pls_fit, Xte, type = "prob")[, "Female"]
+pred_pls <- predict(pls_fit, Xte)
+roc_pls  <- roc(yte, prob_pls, levels = c("Male", "Female"),
+                direction = "<", quiet = TRUE)
+
+cat("PLS-DA all variables, test AUC:", round(as.numeric(auc(roc_pls)), 3), "\n")
+confusionMatrix(pred_pls, yte, positive = "Female")
+```
+
+```{r roc-comparison}
+ggroc(list(`PLS-DA (RFE panel)` = roc_te,
+           `PLS-DA (all vars)` = roc_pls,
+           `Random Forest` = roc_rf), legacy.axes = TRUE) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  theme_minimal() +
+  labs(title = "Test set ROC", x = "1 - Specificity",
+       y = "Sensitivity", color = "Model")
+
+```
+
+```{r compare}
+cat("PLS-DA (all vars): CV AUC", round(max(pls_fit$results$ROC), 3), "\n")
+cat("Random Forest: CV AUC", round(max(rf_fit$results$ROC), 3),
+    "| Test AUC", round(as.numeric(auc(roc_rf)), 3), "\n")
+cat("PLS-DA (RFE panel): Test AUC", round(as.numeric(auc(roc_te)), 3),
+    "(its CV AUC is optimistic: variable selection used the training labels)\n")
+```
+
+# 7. Uncertainty
+
+```{r uncertainty}
+uncertainty <- function(label, cv_auc, roc_obj, prob, pred, B = 2000) {
+  cat("\n==", label, "==\n")
+  cat(sprintf("CV AUROC (resamples): %.3f +- %.3f\n", mean(cv_auc), sd(cv_auc)))
+  print(ci.auc(roc_obj, method = "delong"))
+  set.seed(seed)
+  idx_cls <- split(seq_along(yte), yte)
+  boot <- t(replicate(B, {
+    ii <- unlist(lapply(idx_cls, function(ix) ix[sample.int(length(ix), replace = TRUE)]))
+    r  <- roc(yte[ii], prob[ii], levels = c("Male", "Female"), direction = "<", quiet = TRUE)
+    c(AUC  = as.numeric(auc(r)),
+      Sens = mean(pred[ii][yte[ii] == "Female"] == "Female"),
+      Spec = mean(pred[ii][yte[ii] == "Male"]   == "Male"))
+  }))
+  round(apply(boot, 2, quantile, probs = c(0.025, 0.5, 0.975)), 3)
+}
+
+unc_pls <- uncertainty("PLS-DA (final model)", final_fit$resample$ROC, roc_te, prob_te, pred_te)
+print(unc_pls)
+unc_rf  <- uncertainty("Random Forest", rf_fit$resample$ROC, roc_rf, prob_rf, pred_rf)
+print(unc_rf)
+```
+
+# 8. Conclusions
+
+## 8.1 Important variables for conclusions
+
+```{r variables-randomforest}
+rf_imp <- varImp(rf_fit)$importance
+rf_imp$metabolite <- name_map[rownames(rf_imp)]
+rf_imp <- rf_imp[order(-rf_imp$Overall), ]
+knitr::kable(head(rf_imp[, c("metabolite", "Overall")], 20), digits = 2, row.names = FALSE)
+```
+
+```{r conclusions-numbers}
+auc_te <- as.numeric(auc(roc_te))
+ci_te  <- ci.auc(roc_te)
+cm_te  <- confusionMatrix(pred_te, yte, positive = "Female")
+common <- Reduce(intersect, list(
+  uni$metabolite[uni$fdr < 0.05],
+  unname(name_map[names(vip)[vip > 1]]),
+  unname(name_map[best_feats]),
+  head(rf_imp$metabolite, 20)))
+```
+
+- **Sex prediction.** The PLS-DA model with the `r length(best_feats)` metabolites selected by RFE (`r final_fit$bestTune$ncomp` latent variables) reaches a test AUC of `r round(auc_te, 3)` (DeLong 95% CI `r round(ci_te[1], 3)`-`r round(ci_te[3], 3)`; bootstrap 95% interval `r unc_pls["2.5%", "AUC"]`-`r unc_pls["97.5%", "AUC"]`). With a threshold of 0.5 (positive class: Female), sensitivity is `r round(cm_te$byClass["Sensitivity"], 2)` and specificity is `r round(cm_te$byClass["Specificity"], 2)`.
+- **Model comparison.** Test AUC: PLS-DA with RFE `r round(auc_te, 3)`, PLS-DA with all metabolites `r round(as.numeric(auc(roc_pls)), 3)`, random forest `r round(as.numeric(auc(roc_rf)), 3)`.
+- **Effect of feature selection.** Reducing the model to `r length(best_feats)` metabolites does not improve the test AUC (`r round(auc_te, 3)` vs `r round(as.numeric(auc(roc_pls)), 3)` with all metabolites), but the difference is small compared with the uncertainty of the estimates (DeLong 95% CI `r round(ci_te[1], 3)`-`r round(ci_te[3], 3)`). The reduced model therefore reaches comparable performance with far fewer variables, which makes it simpler to interpret.
+- **Candidate metabolites.** `r length(common)` metabolites are selected by all four approaches (Wilcoxon FDR < 0.05, VIP > 1, RFE and top 20 of the random forest): `r if (length(common) == 0) "none" else paste(common, collapse = ", ")`.
+- **Limitations.** (i) The test set has only `r length(yte)` samples, so the intervals are wide and the results depend on the partition. (ii) The metabolites were selected using the training labels, so the cross-validated AUC of the final model (`r round(mean(final_fit$resample$ROC), 3)`) is optimistic and only the test AUC is an unbiased estimate.
